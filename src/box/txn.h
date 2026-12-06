@@ -58,6 +58,7 @@ extern struct rlist txns;
 
 struct journal_entry;
 struct engine;
+struct index_build_own_key_set;
 struct space;
 struct tuple;
 struct xrow_header;
@@ -132,6 +133,12 @@ enum txn_flag {
 	 * read-only so no writes should be committed.
 	 */
 	TXN_IS_ABORTED_RO_NODE = 0x2000,
+	/**
+	 * Internal PK scan whose only write is an isolated local build marker.
+	 */
+	TXN_IS_INDEX_BUILD = 0x4000,
+	/** At least one statement registered a prepare callback. */
+	TXN_HAS_STMT_PREPARE_TRIGGERS = 0x8000,
 };
 
 enum {
@@ -333,7 +340,7 @@ struct txn_stmt {
 	void *engine_savepoint;
 	/** Redo info: the binary log row */
 	struct xrow_header *row;
-	/** on_commit and/or on_rollback list is not empty. */
+	/** on_commit, on_rollback and/or on_prepare list is not empty. */
 	bool has_triggers;
 	/*
 	 * Flag that shows whether this DELETE statement removes a story
@@ -348,6 +355,8 @@ struct txn_stmt {
 	/** Commit/rollback triggers associated with this statement. */
 	struct rlist on_commit;
 	struct rlist on_rollback;
+	/** Prepare triggers associated with this statement. */
+	struct rlist on_prepare;
 };
 
 /**
@@ -507,6 +516,8 @@ struct txn {
 	struct engine *engines[MAX_TX_ENGINE_COUNT];
 	/** Engine-specific transaction data. Indexed by `engine::id'. */
 	void *engines_tx[MAX_TX_ENGINE_COUNT];
+	/** Own changes of unique keys in hidden indexes, NULL when empty. */
+	struct index_build_own_key_set *index_build_keys;
 	/* A fiber to wake up when transaction is finished. */
 	struct fiber *fiber;
 	/** Timestampt of entry write start. */
@@ -826,6 +837,7 @@ txn_stmt_init_triggers(struct txn_stmt *stmt)
 	if (!stmt->has_triggers) {
 		rlist_create(&stmt->on_commit);
 		rlist_create(&stmt->on_rollback);
+		rlist_create(&stmt->on_prepare);
 		stmt->has_triggers = true;
 	}
 }
@@ -844,6 +856,17 @@ txn_stmt_on_rollback(struct txn_stmt *stmt, struct trigger *trigger)
 {
 	txn_stmt_init_triggers(stmt);
 	trigger_add(&stmt->on_rollback, trigger);
+}
+
+/**
+ * Register a non-yielding callback before engine prepare and PSN allocation.
+ */
+static inline void
+txn_stmt_on_prepare(struct txn_stmt *stmt, struct trigger *trigger)
+{
+	txn_stmt_init_triggers(stmt);
+	txn_set_flags(stmt->txn, TXN_HAS_STMT_PREPARE_TRIGGERS);
+	trigger_add(&stmt->on_prepare, trigger);
 }
 
 /**
