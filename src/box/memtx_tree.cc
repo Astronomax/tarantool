@@ -48,6 +48,7 @@
 #include "trivia/config.h"
 #include "trivia/util.h"
 #include "tt_sort.h"
+#include "qsort_arg.h"
 #include <small/mempool.h>
 
 /**
@@ -1312,29 +1313,55 @@ memtx_tree_index_count(struct index *base, enum iterator_type type,
 	return full_count - invisible_count;
 }
 
+/**
+ * Find an entry by a full unique key, retaining its hint for callers that
+ * need the multikey position or functional key as well as the tuple.
+ */
+template <bool USE_HINT>
+static struct memtx_tree_data<USE_HINT> *
+memtx_tree_index_find(struct memtx_tree_index<USE_HINT> *index,
+		      const char *key, uint32_t part_count)
+{
+	assert(index->base.def->opts.is_unique &&
+	       part_count == index->base.def->key_def->part_count);
+	struct key_def *cmp_def = memtx_tree_cmp_def(&index->tree);
+	struct memtx_tree_key_data<USE_HINT> key_data;
+	key_data.key = key;
+	key_data.part_count = part_count;
+	if (USE_HINT)
+		key_data.set_hint(key_hint(key, part_count, cmp_def));
+	return memtx_tree_find(&index->tree, &key_data);
+}
+
+template <bool USE_HINT>
+static int
+memtx_tree_index_get_raw(struct index *base, const char *key,
+			 uint32_t part_count, struct tuple **result)
+{
+	struct memtx_tree_index<USE_HINT> *index =
+		(struct memtx_tree_index<USE_HINT> *)base;
+	struct memtx_tree_data<USE_HINT> *res =
+		memtx_tree_index_find(index, key, part_count);
+	*result = res == NULL ? NULL : res->tuple;
+	return 0;
+}
+
 template <bool USE_HINT>
 static int
 memtx_tree_index_get_internal(struct index *base, const char *key,
 			      uint32_t part_count, struct tuple **result,
 			      bool is_rw)
 {
-	assert(base->def->opts.is_unique &&
-	       part_count == base->def->key_def->part_count);
 	struct memtx_tree_index<USE_HINT> *index =
 		(struct memtx_tree_index<USE_HINT> *)base;
-	struct key_def *cmp_def = memtx_tree_cmp_def(&index->tree);
+	struct memtx_tree_data<USE_HINT> *res =
+		memtx_tree_index_find(index, key, part_count);
 	struct txn *txn = in_txn();
 	struct space *space = space_by_id(base->def->space_id);
-	struct memtx_tree_key_data<USE_HINT> key_data;
-	key_data.key = key;
-	key_data.part_count = part_count;
-	if (USE_HINT)
-		key_data.set_hint(key_hint(key, part_count, cmp_def));
-	struct memtx_tree_data<USE_HINT> *res =
-		memtx_tree_find(&index->tree, &key_data);
 	if (res == NULL) {
 		*result = NULL;
-		assert(part_count == cmp_def->unique_part_count);
+		assert(part_count ==
+		       memtx_tree_cmp_def(&index->tree)->unique_part_count);
 		memtx_tx_track_point(txn, space, base, key);
 		return 0;
 	}
@@ -1969,6 +1996,212 @@ memtx_tree_func_index_replace(struct index *base, struct tuple *old_tuple,
 end:
 	region_truncate(region, region_svp);
 	return rc;
+}
+
+/** One cached functional key and the physical change made with it. */
+struct memtx_func_build_key {
+	/** Entry with a referenced functional key. */
+	struct memtx_tree_data<true> data;
+	/** Displaced entry, owning its former tree reference. */
+	struct memtx_tree_data<true> removed;
+};
+
+/** Captured new keys followed by old keys, with independent undo entries. */
+struct memtx_func_build_state {
+	/** Captured keys in physical replacement order. */
+	struct memtx_func_build_key *keys;
+	/** Number of initialized entries. */
+	size_t count;
+	/** Number of new keys at the beginning of the array. */
+	size_t new_count;
+	/** Inserted new-key prefix, owning the tree references. */
+	size_t inserted_count;
+	/** Allocated array capacity. */
+	size_t capacity;
+};
+
+/** The tuple is constant within each separately sorted old/new key segment. */
+static int
+memtx_tree_func_build_key_compare(const void *a, const void *b, void *arg)
+{
+	const struct memtx_func_build_key *key_a =
+		(const struct memtx_func_build_key *)a;
+	const struct memtx_func_build_key *key_b =
+		(const struct memtx_func_build_key *)b;
+	return memtx_tree_qcompare<true>(&key_a->data, &key_b->data, arg);
+}
+
+/** Retain distinct functional keys before entering the non-yielding prepare. */
+static int
+memtx_tree_func_build_collect(struct index *base, struct tuple *tuple,
+			      struct memtx_func_build_state *s)
+{
+	if (tuple == NULL)
+		return 0;
+	struct memtx_engine *memtx = (struct memtx_engine *)base->engine;
+	struct region *region = &fiber()->gc;
+	size_t svp = region_used(region);
+	size_t begin = s->count;
+	struct key_list_iterator it;
+	int rc = key_list_iterator_create(&it, tuple, base->def, true,
+					  memtx->func_key_format);
+	struct tuple *key;
+	while (rc == 0) {
+		rc = key_list_iterator_next(&it, &key);
+		if (rc != 0 || key == NULL)
+			break;
+		if (tuple_key_is_excluded(key, base->def->key_def, MULTIKEY_NONE))
+			continue;
+		if (s->count == s->capacity) {
+			s->capacity = MAX(16, 2 * s->capacity);
+			s->keys = (struct memtx_func_build_key *)xrealloc(
+				s->keys, s->capacity * sizeof(*s->keys));
+		}
+		struct memtx_func_build_key *entry = &s->keys[s->count++];
+		memset(entry, 0, sizeof(*entry));
+		entry->data.tuple = tuple;
+		entry->data.hint = (hint_t)key;
+		tuple_ref(key);
+	}
+	region_truncate(region, svp);
+	if (rc != 0 || s->count == begin)
+		return rc;
+	qsort_arg(s->keys + begin, s->count - begin, sizeof(*s->keys),
+		  memtx_tree_func_build_key_compare, base->def->key_def);
+	size_t count = begin;
+	for (size_t i = begin; i < s->count; i++) {
+		if (count > begin && memtx_tree_func_build_key_compare(
+				&s->keys[count - 1], &s->keys[i],
+				base->def->key_def) == 0) {
+			tuple_unref((struct tuple *)s->keys[i].data.hint);
+			continue;
+		}
+		s->keys[count++] = s->keys[i];
+	}
+	s->count = count;
+	return 0;
+}
+
+/** The callback owns copies that outlive engine state on finalization. */
+static int
+memtx_tree_func_build_log(struct memtx_func_build_state *s, size_t begin,
+			  size_t end, bool is_delete, index_build_key_f cb,
+			  void *arg)
+{
+	for (size_t i = begin; i < end; i++) {
+		struct memtx_func_build_key *key = &s->keys[i];
+		const char *data = tuple_data((struct tuple *)key->data.hint);
+		if (cb(key->data.tuple, is_delete, data, arg) != 0)
+			return -1;
+	}
+	return 0;
+}
+
+int
+memtx_tree_func_build_prepare(struct index *index, struct tuple *old_tuple,
+			      struct tuple *new_tuple, index_build_key_f cb,
+			      void *arg, void **state)
+{
+	struct memtx_func_build_state *s =
+		(struct memtx_func_build_state *)xcalloc(1, sizeof(*s));
+	*state = s;
+	if (memtx_tree_func_build_collect(index, new_tuple, s) != 0)
+		return -1;
+	s->new_count = s->count;
+	if (memtx_tree_func_build_collect(index, old_tuple, s) != 0)
+		return -1;
+	if (cb == NULL)
+		return 0;
+	/* Uniqueness checks need the old owner removed before its insert. */
+	if (memtx_tree_func_build_log(s, s->new_count, s->count,
+				      true, cb, arg) != 0)
+		return -1;
+	return memtx_tree_func_build_log(s, 0, s->new_count, false, cb, arg);
+}
+
+/** Return displaced tree references and undo successful inserts in reverse. */
+static void
+memtx_tree_func_build_undo(struct memtx_tree_index<true> *index,
+			   struct memtx_func_build_state *s)
+{
+	for (size_t i = s->count; i > 0; i--) {
+		struct memtx_func_build_key *key = &s->keys[i - 1];
+		if (i <= s->inserted_count) {
+			int rc = memtx_tree_index_delete_value_impl<true>(
+				index, key->data, NULL);
+			VERIFY(rc == 0);
+			tuple_unref((struct tuple *)key->data.hint);
+		}
+		if (key->removed.tuple != NULL) {
+			int rc = memtx_tree_index_insert_impl<true>(
+				index, key->removed, NULL, NULL);
+			VERIFY(rc == 0);
+			key->removed.tuple = NULL;
+		}
+	}
+	s->inserted_count = 0;
+}
+
+int
+memtx_tree_func_build_replace(struct index *base, struct tuple *old_tuple,
+			      struct tuple *new_tuple, void *state)
+{
+	struct memtx_tree_index<true> *index =
+		(struct memtx_tree_index<true> *)base;
+	struct memtx_func_build_state *s =
+		(struct memtx_func_build_state *)state;
+	assert(s->inserted_count == 0);
+	if (new_tuple != NULL) {
+		for (size_t i = 0; i < s->new_count; i++) {
+			struct memtx_func_build_key *key = &s->keys[i];
+			struct memtx_tree_data<true> successor;
+			bool duplicate;
+			int rc = memtx_tree_index_replace_multikey_one(
+				index, old_tuple, new_tuple, DUP_INSERT,
+				key->data.hint, &key->removed, &successor,
+				&duplicate);
+			if (rc != 0)
+				goto fail;
+			assert(!duplicate);
+			tuple_ref((struct tuple *)key->data.hint);
+			s->inserted_count++;
+		}
+	}
+	if (old_tuple != NULL) {
+		for (size_t i = s->new_count; i < s->count; i++) {
+			struct memtx_func_build_key *key = &s->keys[i];
+			int rc = memtx_tree_index_delete_value_impl<true>(
+				index, key->data, &key->removed);
+			if (rc != 0)
+				goto fail;
+		}
+	}
+	return 0;
+fail:
+	memtx_tree_func_build_undo(index, s);
+	return -1;
+}
+
+void
+memtx_tree_func_build_finish(struct index *base, void *state, bool rollback)
+{
+	if (state == NULL)
+		return;
+	struct memtx_func_build_state *s =
+		(struct memtx_func_build_state *)state;
+	if (rollback) {
+		struct memtx_tree_index<true> *index =
+			(struct memtx_tree_index<true> *)base;
+		memtx_tree_func_build_undo(index, s);
+	}
+	for (size_t i = 0; i < s->count; i++) {
+		struct memtx_func_build_key *key = &s->keys[i];
+		if (key->removed.tuple != NULL)
+			tuple_unref((struct tuple *)key->removed.hint);
+		tuple_unref((struct tuple *)key->data.hint);
+	}
+	free(s->keys);
+	free(s);
 }
 
 template <bool USE_HINT>
@@ -3092,6 +3325,7 @@ static const struct memtx_index_vtab memtx_tree_disabled_index_vtab = {
 	/* .base = */ memtx_tree_disabled_index_vtab_base,
 	/* .get_internal = */ generic_memtx_index_get_internal,
 	/* .replace = */ memtx_tree_disabled_index_replace,
+	/* .get_raw = */ NULL,
 	/* .begin_build = */ generic_memtx_index_begin_build,
 	/* .reserve = */ generic_memtx_index_reserve,
 	/* .build_next = */ memtx_tree_disabled_index_build_next,
@@ -3164,6 +3398,7 @@ get_memtx_tree_index_vtab(void)
 		/* .replace = */ is_mk ? memtx_tree_index_replace_multikey :
 				 is_func ? memtx_tree_func_index_replace :
 				 memtx_tree_index_replace<USE_HINT>,
+		/* .get_raw = */ memtx_tree_index_get_raw<USE_HINT>,
 		/* .begin_build = */ memtx_tree_index_begin_build<USE_HINT>,
 		/* .reserve = */ memtx_tree_index_reserve<USE_HINT>,
 		/* .build_next = */ is_mk ? memtx_tree_index_build_next_multikey :

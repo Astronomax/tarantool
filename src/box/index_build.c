@@ -1325,6 +1325,17 @@ index_build_drain(struct index_build_ctx *ctx)
 	while (ctx->active_checks != 0)
 		fiber_cond_wait(&ctx->checks_done);
 	trigger_clear(&ctx->on_replace);
+	/*
+	 * WARNING: Prepared transactions survive the loop above, but we remove
+	 * their rollback hooks below. In Memtx, ordinary rollback uses the old
+	 * space and does not undo changes in the building index. Safety relies
+	 * on rolling back the DDL before rolling back a prepared writer.
+	 *
+	 * This guarantee is broken if an explicit DDL transaction times out
+	 * during the build: it can still publish the new index and yield without
+	 * rolling back the DDL. This case remains unresolved; removing prepared
+	 * writers' rollback hooks is not safe without that guarantee.
+	 */
 	rlist_foreach_entry_safe(stmt, &ctx->stmts, link, next) {
 		trigger_clear(&stmt->on_prepare);
 		trigger_clear(&stmt->on_commit);

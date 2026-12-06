@@ -31,10 +31,13 @@
  * SUCH DAMAGE.
  */
 
+#include "index_build.h"
+
 #if defined(__cplusplus)
 extern "C" {
 #endif /* defined(__cplusplus) */
 
+struct tuple;
 struct index;
 struct index_def;
 struct index_read_view;
@@ -58,6 +61,24 @@ memtx_tree_index_read_view_dump_sort_data(
 int
 memtx_tree_index_build_using_sort_data(struct index *base,
 				       struct memtx_sort_data_reader *reader);
+
+/**
+ * Capture functional keys and pass them to cb, old keys before new ones.
+ * The callback may be NULL. Key memory is valid only during the callback.
+ */
+int
+memtx_tree_func_build_prepare(struct index *index, struct tuple *old_tuple,
+			      struct tuple *new_tuple, index_build_key_f cb,
+			      void *arg, void **state);
+
+/** Apply a captured functional replacement without evaluating its function. */
+int
+memtx_tree_func_build_replace(struct index *index, struct tuple *old_tuple,
+			      struct tuple *new_tuple, void *state);
+
+/** Commit or undo the captured replacement and release its key references. */
+void
+memtx_tree_func_build_finish(struct index *index, void *state, bool rollback);
 
 #if defined(__cplusplus)
 } /* extern "C" */

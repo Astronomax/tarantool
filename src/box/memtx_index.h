@@ -44,6 +44,12 @@ struct memtx_index_vtab {
 		       struct tuple *new_tuple, enum dup_replace_mode mode,
 		       struct tuple **result, struct tuple **successor);
 	/**
+	 * Find a tuple as stored in the index, without MVCC clarification
+	 * or read tracking.
+	 */
+	int (*get_raw)(struct index *index, const char *key,
+		       uint32_t count, struct tuple **result);
+	/**
 	 * Two-phase index creation: begin building, add tuples, finish.
 	 */
 	void (*begin_build)(struct index *index);
