@@ -59,6 +59,16 @@ g.test_local_nop_in_pending_transaction = function(cg)
             return {box.space.sync:select{}, box.space['local']:select{}}
         end)
         t.assert_equals(tuples, {{{1}}, {{1}, {2}}})
+        box.cfg{replication_synchro_quorum = 1}
+        local promote = require('fiber').new(box.ctl.promote)
+        promote:set_joinable(true)
+        local ok, err = promote:join(10)
+        t.assert(ok, tostring(err))
+        t.helpers.retrying({}, function()
+            t.assert_equals(box.info.synchro.queue.len, 0)
+        end)
+        t.assert_equals(box.space.sync:select{}, {{1}})
+        t.assert_equals(box.space['local']:select{}, {{1}, {2}})
     end)
 end
 
